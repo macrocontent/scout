@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { dirname, join } from 'path';
 import { scoutConfig } from '../config';
 import type { SelfHostLicenseTierId } from './selfHostLicense';
+import { readVerifiedOfflineLicense } from './licenseOfflineJwt';
 import { applyWorkerLimitFromLicense, assertWorkerCountWithinLicense } from './workerLimits';
 
 export type LicenseState = {
@@ -130,13 +131,12 @@ export async function refreshLicenseFromPlatform(): Promise<LicenseState> {
 
     const data = (await res.json()) as Record<string, unknown>;
     if (!res.ok || data.ok === false) {
-      const offline = readOfflineToken();
-      if (offline && isOfflineTokenUsable(offline)) {
-        applyOfflineClaims(offline);
+      const offline = acceptOfflineGrace(readOfflineToken());
+      if (offline) {
         state = {
           ...state,
+          ...offline,
           valid: true,
-          offlineToken: offline,
           lastError: String(data.error || 'Online validation failed — using offline grace token'),
           lastCheckAt: Date.now(),
         };
@@ -170,13 +170,12 @@ export async function refreshLicenseFromPlatform(): Promise<LicenseState> {
     applyWorkerLimitFromLicense();
     return state;
   } catch (err) {
-    const offline = readOfflineToken();
-    if (offline && isOfflineTokenUsable(offline)) {
-      applyOfflineClaims(offline);
+    const offline = acceptOfflineGrace(readOfflineToken());
+    if (offline) {
       state = {
         ...state,
+        ...offline,
         valid: true,
-        offlineToken: offline,
         lastError: `Heartbeat failed (${err instanceof Error ? err.message : String(err)}) — offline grace`,
         lastCheckAt: Date.now(),
       };
@@ -193,44 +192,19 @@ export async function refreshLicenseFromPlatform(): Promise<LicenseState> {
   }
 }
 
-function parseOfflineClaims(token: string): {
-  max_workers?: number;
-  tier?: SelfHostLicenseTierId;
-} | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<
-      string,
-      unknown
-    >;
-    if (payload.type !== 'scout_license') return null;
-    return {
-      max_workers: typeof payload.max_workers === 'number' ? payload.max_workers : undefined,
-      tier: typeof payload.tier === 'string' ? (payload.tier as SelfHostLicenseTierId) : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function applyOfflineClaims(token: string) {
-  const claims = parseOfflineClaims(token);
-  if (!claims) return;
-  if (claims.tier) state = { ...state, tier: claims.tier };
-  if (claims.max_workers != null) state = { ...state, maxWorkers: claims.max_workers };
-}
-
-function isOfflineTokenUsable(token: string): boolean {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: number };
-    if (!payload.exp) return false;
-    return payload.exp * 1000 > Date.now();
-  } catch {
-    return false;
-  }
+function acceptOfflineGrace(token: string | null): Pick<
+  LicenseState,
+  'tier' | 'maxWorkers' | 'maxDeployments' | 'offlineToken'
+> | null {
+  if (!token) return null;
+  const claims = readVerifiedOfflineLicense(token);
+  if (!claims) return null;
+  return {
+    tier: (claims.tier as SelfHostLicenseTierId | undefined) ?? state.tier,
+    maxWorkers: claims.max_workers ?? state.maxWorkers,
+    maxDeployments: claims.max_deployments ?? state.maxDeployments,
+    offlineToken: token,
+  };
 }
 
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
